@@ -184,7 +184,7 @@ npm start
 
 ### 5.2 Scan QR Code
 
-1. A QR code will appear in your terminal
+1. Start WAHA (`docker compose -f waha/docker-compose.yaml up -d`), run `bash waha/qr-watch.sh` and open `waha/media/qr/qr.html`
 2. Open WhatsApp on your **dedicated bot phone**
 3. Go to **Settings > Linked Devices > Link a Device**
 4. Scan the QR code
@@ -208,10 +208,10 @@ You should see logs like:
 After connecting, send a message in each group you want to monitor. Logan will log:
 
 ```
-[MESSAGE] Group: My Group Name (120363XXXXXXXXXX@g.us)
+[MESSAGE] Group: My Group Name (120363000000000002@g.us)
 ```
 
-The part in parentheses (`120363XXXXXXXXXX@g.us`) is the group ID.
+The part in parentheses (`120363000000000002@g.us`) is the group ID.
 
 ### 6.2 Update Configuration
 
@@ -219,8 +219,8 @@ Edit `src/config.ts` to add your groups:
 
 ```typescript
 export const ALLOWED_GROUPS: AllowedGroup[] = [
-  { id: '120363XXXXXXXXXX@g.us', name: 'My First Group' },
-  { id: '120363YYYYYYYYYY@g.us', name: 'My Second Group' },
+  { id: '120363000000000002@g.us', name: 'My First Group' },
+  { id: '120363000000000003@g.us', name: 'My Second Group' },
   // Add more groups as needed
 ];
 ```
@@ -379,7 +379,7 @@ docker run -d \
   --name logan \
   --env-file .env \
   -p 7700:7700 \
-  -v $(pwd)/auth_info_baileys:/app/auth_info_baileys \
+  -e WAHA_URL=http://host.docker.internal:3100 \
   logan
 ```
 
@@ -425,9 +425,8 @@ server {
 ### QR Code Not Appearing
 
 ```bash
-# Delete auth folder and restart
-rm -rf auth_info_baileys
-npm start
+# Show a fresh QR code for the WAHA session
+bash waha/qr-watch.sh   # then open waha/media/qr/qr.html and scan
 ```
 
 ### Messages Not Logging
@@ -462,9 +461,9 @@ npm start
 
 ### Connection Keeps Dropping
 
-1. Don't open WhatsApp Web in a browser (conflicts with Baileys)
+1. Check that the WAHA container is up: `docker ps` should list `logan-waha`, and `docker logs logan-waha --tail 50` shows why a session dropped
 2. Check internet stability
-3. Look for 440 errors (WhatsApp rate limiting)
+3. Check `/api/health` - the `waha` block shows the session status and when the last event arrived
 
 ---
 

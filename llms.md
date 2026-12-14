@@ -34,7 +34,7 @@ whatsapp-logger/
 │   ├── api.ts             # Express HTTP API, message queue with rate limiting
 │   ├── config.ts          # Allowed groups configuration
 │   └── types.ts           # TypeScript interfaces
-├── auth_info/             # WhatsApp session (auto-created, gitignored)
+├── waha/                  # WAHA container config, pairing helper, sessions/ (gitignored)
 ├── dist/                  # Compiled JS (after npm run build)
 ├── .env                   # Environment variables (create this)
 └── package.json
@@ -78,7 +78,7 @@ Bot LID: 1234567890123@lid              → Use 1234567890123 for BOT_LID
 Edit `src/config.ts`:
 ```typescript
 export const ALLOWED_GROUPS: AllowedGroup[] = [
-  { id: '120363012345678901@g.us', name: 'Group Name' },
+  { id: '120363000000000001@g.us', name: 'Group Name' },
 ];
 ```
 
@@ -125,7 +125,7 @@ curl -X POST http://localhost:7700/api/send-message \
   -H "Content-Type: application/json" \
   -H "x-api-key: your-api-key" \
   -d '{
-    "groupId": "120363012345678901@g.us",
+    "groupId": "120363000000000001@g.us",
     "message": "@User Hello!",
     "mentionNumber": "972501234567"
   }'
@@ -138,7 +138,7 @@ curl -X POST http://localhost:7700/api/send-message \
   -H "Content-Type: application/json" \
   -H "x-api-key: your-api-key" \
   -d '{
-    "groupId": "120363012345678901@g.us",
+    "groupId": "120363000000000001@g.us",
     "text": "Check out this news!",
     "imageUrl": "https://example.com/image.jpg"
   }'
@@ -155,7 +155,7 @@ curl -X POST http://localhost:7700/api/send-message \
 ```
 1. User sends message (group or DM)
    ↓
-2. Baileys receives via messages.upsert event
+2. WAHA (GOWS engine) receives it and pushes a realtime event; src/whatsapp/ hands it to the handler as messages.upsert
    ↓
 3. messageHandler.ts classifies:
    - @g.us → Group message (check if in ALLOWED_GROUPS)
@@ -253,7 +253,7 @@ x-api-key: your-api-key
 
 # Start tunnel
 cloudflared tunnel --url http://localhost:7700
-# Output: https://random-name.trycloudflare.com
+# Output: a public https URL for your tunnel
 ```
 
 Use this URL in Make.com HTTP module.
@@ -322,9 +322,9 @@ interface WebhookPayload {
 
 | Format | Example | Type |
 |--------|---------|------|
-| `@g.us` | `120363XXXXXXXXXX@g.us` | Group |
+| `@g.us` | `120363000000000002@g.us` | Group |
 | `@s.whatsapp.net` | `972501234567@s.whatsapp.net` | DM (phone) |
-| `@lid` | `8100492890313@lid` | DM (internal ID) |
+| `@lid` | `123456789012345@lid` | DM (internal ID) |
 | `@broadcast` | `status@broadcast` | Ignored |
 
 ## Troubleshooting
@@ -346,7 +346,7 @@ interface WebhookPayload {
 WhatsApp is rate limiting. The bot has built-in exponential backoff:
 - Close all WhatsApp Web sessions
 - Wait 5-10 minutes
-- Delete `auth_info/` folder and re-scan QR if persistent
+- Check the WAHA container (`docker logs logan-waha`); re-link with `bash waha/qr-watch.sh` only if the session asks for a QR
 
 ### Messages not sending
 
@@ -391,9 +391,7 @@ pm2 startup
 
 ## Dependencies
 
-- `@whiskeysockets/baileys` - WhatsApp Web API
+- WAHA (GOWS engine) - WhatsApp connection, a local Docker container (`waha/`), used through `src/whatsapp/`
 - `@supabase/supabase-js` - Database client
 - `express` - HTTP API server
 - `dotenv` - Environment variables
-- `pino` - Logger (Baileys requirement)
-- `qrcode-terminal` - QR code display

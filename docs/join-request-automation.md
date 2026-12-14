@@ -107,7 +107,7 @@ Reports are saved as timestamped JSON files in `reports/join-requests/`:
       "errors": [],
       "details": {
         "approvedJids": ["972501234567@s.whatsapp.net", "..."],
-        "rejectedJids": ["972509999999@s.whatsapp.net"],
+        "rejectedJids": ["972501234560@s.whatsapp.net"],
         "waitlistedJids": []
       }
     }
@@ -133,9 +133,9 @@ Detailed Results by Group:
 📱 וייב קודינג
    ✅ Approved: 2
       - +972501234567
-      - +972508765432
+      - +972509876543
    ❌ Rejected: 1
-      - +972509999999
+      - +972501234560
 ```
 
 ### Admin Notifications
@@ -163,7 +163,7 @@ Admins receive DM summaries in Hebrew:
 
 **Solution**: Promote Logan to admin in the group settings
 - Go to Group Info → Participants
-- Find Logan (972559507005)
+- Find Logan (972501234567)
 - Tap → Make Group Admin
 
 ### No Pending Requests
@@ -205,7 +205,7 @@ If bots are getting through:
    - Mass join detection
 
 2. **joinRequestProcessor.ts**: Core logic
-   - Fetch pending requests via Baileys API
+   - Fetch pending requests via WAHA
    - Calculate bot scores
    - Execute approve/reject actions
    - Handle group capacity

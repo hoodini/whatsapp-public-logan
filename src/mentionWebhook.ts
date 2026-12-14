@@ -30,7 +30,7 @@ const BOT_LID = process.env.BOT_LID; // WhatsApp internal ID (from mention logs)
 
 /**
  * Normalize a JID by removing the device suffix (e.g., :0, :12)
- * "1602794598430:0@s.whatsapp.net" -> "1602794598430@s.whatsapp.net"
+ * "123456789012345:0@s.whatsapp.net" -> "123456789012345@s.whatsapp.net"
  */
 function normalizeJid(jid: string): string {
   return jid.replace(/:\d+@/, '@');
@@ -38,7 +38,7 @@ function normalizeJid(jid: string): string {
 
 /**
  * Extract the ID part from a JID (before the @)
- * "1602794598430@lid" -> "1602794598430"
+ * "123456789012345@lid" -> "123456789012345"
  */
 function extractId(jid: string): string {
   return jid.split('@')[0].split(':')[0];

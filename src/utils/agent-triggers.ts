@@ -11,34 +11,27 @@
  *   @Logan ! dir                 → Direct shell command (no AI)
  */
 
-// Authorized admins who can use agent features and text triggers everywhere
-// Configured via AGENT_ADMIN_NUMBERS environment variable (comma-separated)
-const AUTHORIZED_ADMINS = new Set(
-  (process.env.AGENT_ADMIN_NUMBERS || '').split(',').map(n => n.trim()).filter(n => n)
-);
+import { ADMIN_NUMBER, FREE_CHAT_GROUP_IDS, PUBLIC_AGENT_GROUP_ID } from '../config';
 
-// Groups where ALL users can use agent features (video, tools, etc.)
-// Configured via AGENT_PUBLIC_GROUPS environment variable (comma-separated)
-const PUBLIC_AGENT_GROUPS = new Set(
-  (process.env.AGENT_PUBLIC_GROUPS || '').split(',').map(g => g.trim()).filter(g => g)
-);
+// Authorized admin who can use agent features and text triggers everywhere (logan.config.json)
+const AUTHORIZED_ADMIN = ADMIN_NUMBER;
+
+// The brain emoji group where ALL users can use agent features
+const PUBLIC_AGENT_GROUP = PUBLIC_AGENT_GROUP_ID;
 
 // Groups where ALL USERS can trigger Logan with text mentions of "logan" or "לוגן"
-// Note: Admins can use text triggers in ANY group (see isAdminTextTriggerAllowed)
+// Note: Admin can use text triggers in ANY group (see isAdminTextTriggerAllowed)
 // IMPORTANT: Being in FREE_CHAT_GROUPS only allows TEXT chat with Logan
-// Tool usage (video, landing pages, web search) requires admin OR being in PUBLIC_AGENT_GROUPS
-// Configured via AGENT_FREE_CHAT_GROUPS environment variable (comma-separated)
-const FREE_CHAT_GROUPS = new Set(
-  (process.env.AGENT_FREE_CHAT_GROUPS || '').split(',').map(g => g.trim()).filter(g => g)
-);
+// Tool usage (video, landing pages, web search) is ONLY for admin + brain emoji group
+const FREE_CHAT_GROUPS = FREE_CHAT_GROUP_IDS;
 
 /**
- * Check if a sender is an authorized admin
- * Admins can use text triggers ("לוגן", "logan") in ANY group or DM
+ * Check if a sender is the authorized admin
+ * Admin can use text triggers ("לוגן", "logan") in ANY group or DM
  */
 export function isAuthorizedAdmin(senderNumber: string): boolean {
   const normalized = senderNumber.replace(/[^0-9]/g, '');
-  return AUTHORIZED_ADMINS.has(normalized);
+  return !!AUTHORIZED_ADMIN && normalized === AUTHORIZED_ADMIN;
 }
 
 /**
@@ -180,8 +173,8 @@ export interface TriggerResult {
  * 4. Everything else → Groq (fast chat)
  *
  * Authorization:
- * - Admins (configured via AGENT_ADMIN_NUMBERS) can use agent features in ANY group
- * - All users in public agent groups (configured via AGENT_PUBLIC_GROUPS) can use agent features
+ * - Admin can use agent features in ANY group
+ * - All users in brain emoji group can use agent features
  */
 export function shouldRouteToAgent(
   message: string,
@@ -198,11 +191,11 @@ export function shouldRouteToAgent(
   console.log(`[AGENT-TRIGGER]   Raw sender: "${senderNumber}"`);
   console.log(`[AGENT-TRIGGER]   Normalized: "${normalizedSender}"`);
   console.log(`[AGENT-TRIGGER]   Group ID: "${groupId || 'N/A'}"`);
-  console.log(`[AGENT-TRIGGER]   Authorized admins: [${Array.from(AUTHORIZED_ADMINS).join(', ')}]`);
+  console.log(`[AGENT-TRIGGER]   Admin check: "${normalizedSender}" === "${AUTHORIZED_ADMIN}" → ${normalizedSender === AUTHORIZED_ADMIN}`);
 
-  // Check authorization: admin OR anyone in public agent groups
-  const isAdmin = AUTHORIZED_ADMINS.has(normalizedSender);
-  const isInPublicAgentGroup = groupId ? PUBLIC_AGENT_GROUPS.has(groupId) : false;
+  // Check authorization: admin OR anyone in brain emoji group
+  const isAdmin = !!AUTHORIZED_ADMIN && normalizedSender === AUTHORIZED_ADMIN;
+  const isInPublicAgentGroup = groupId === PUBLIC_AGENT_GROUP;
   const isAuthorized = isAdmin || isInPublicAgentGroup;
 
   console.log(`[AGENT-TRIGGER]   Is admin: ${isAdmin}, In public group: ${isInPublicAgentGroup}, Authorized: ${isAuthorized}`);
@@ -472,13 +465,13 @@ export function isAuthorizedForVoice(senderNumber: string, groupId?: string): bo
   // Normalize sender number
   const normalizedSender = senderNumber.replace(/@s\.whatsapp\.net$/, '');
 
-  // Admins are always authorized
-  if (AUTHORIZED_ADMINS.has(normalizedSender)) {
+  // Admin is always authorized
+  if (normalizedSender === AUTHORIZED_ADMIN) {
     return true;
   }
 
-  // Anyone in public agent groups is authorized
-  if (groupId && PUBLIC_AGENT_GROUPS.has(groupId)) {
+  // Anyone in the brain emoji group is authorized
+  if (groupId === PUBLIC_AGENT_GROUP) {
     return true;
   }
 

@@ -3,13 +3,11 @@
  * Downloads images from WhatsApp messages and saves them to temp files
  */
 
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
-import { proto } from '@whiskeysockets/baileys';
+import { downloadMessageMedia } from '../whatsapp';
+import { WAMessage } from '../whatsapp';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-
-type WAMessage = proto.IWebMessageInfo;
 
 // Supported image MIME types
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -87,7 +85,7 @@ export async function downloadImage(message: WAMessage): Promise<DownloadedImage
 
   try {
     // Download the media as a buffer
-    const buffer = await downloadMediaMessage(message, 'buffer', {}) as Buffer;
+    const buffer = await downloadMessageMedia(message) as Buffer;
 
     if (!buffer || buffer.length === 0) {
       return {

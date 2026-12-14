@@ -1,4 +1,4 @@
-import { WASocket } from '@whiskeysockets/baileys';
+import { WhatsAppClient } from '../whatsapp';
 
 export interface BotScore {
   score: number;
@@ -27,7 +27,7 @@ const SUSPICIOUS_PHONE_PATTERNS = [
  * Score ranges from 0 (definitely human) to 5+ (definitely bot)
  */
 export async function calculateBotScore(
-  sock: WASocket,
+  sock: WhatsAppClient,
   jid: string
 ): Promise<BotScore> {
   let score = 0;
@@ -83,7 +83,7 @@ export async function calculateBotScore(
  * Returns array of scores indexed by jid.
  */
 export async function calculateBotScores(
-  sock: WASocket,
+  sock: WhatsAppClient,
   jids: string[]
 ): Promise<Map<string, BotScore>> {
   const scores = new Map<string, BotScore>();

@@ -1,0 +1,25 @@
+{
+  "adminNumber": "972501234567",
+  "groups": [
+    {
+      "id": "120363000000000001@g.us",
+      "name": "My Community"
+    },
+    {
+      "id": "120363000000000002@g.us",
+      "name": "Bot Playground"
+    },
+    {
+      "id": "120363000000000003@newsletter",
+      "name": "My Channel"
+    }
+  ],
+  "freeChatGroups": [
+    "120363000000000002@g.us"
+  ],
+  "publicResponseGroups": [
+    "120363000000000002@g.us"
+  ],
+  "publicAgentGroup": "120363000000000002@g.us",
+  "webSearchGroup": "120363000000000002@g.us"
+}

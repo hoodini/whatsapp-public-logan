@@ -1,0 +1,23 @@
+# WAHA (WhatsApp HTTP API) with the GOWS engine - Logan's WhatsApp connection.
+# Secrets live in ./.env (not committed). Dashboard: http://localhost:3100/dashboard
+services:
+  waha:
+    image: devlikeapro/waha:gows
+    container_name: logan-waha
+    restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    logging:
+      driver: 'json-file'
+      options:
+        max-size: '50m'
+        max-file: '5'
+    ports:
+      # Local only. Port 3000 on this machine is taken by Langfuse.
+      - '127.0.0.1:3100:3000/tcp'
+    volumes:
+      - './sessions:/app/.sessions'
+      - './media:/app/.media'
+    env_file:
+      - .env

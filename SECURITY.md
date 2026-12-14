@@ -26,11 +26,11 @@ openssl rand -hex 32
 
 ### 2. WhatsApp Session Credentials
 
-The `auth_info/` directory contains your WhatsApp session credentials. **This directory must NEVER be committed or shared.**
+The `waha/sessions/` directory (held by the WAHA container) contains your WhatsApp session credentials, and `waha/.env` holds the WAHA API key. **Neither may ever be committed or shared.**
 
 - If leaked, anyone can impersonate your bot
-- Rotate credentials by deleting `auth_info/` and re-scanning QR
-- Back up `auth_info/` securely (encrypted, offline)
+- Rotate credentials by deleting `waha/sessions/`, restarting WAHA and re-linking with `bash waha/qr-watch.sh`
+- Back up `waha/sessions/` securely (encrypted, offline)
 
 ### 3. Supabase Security
 
@@ -99,7 +99,7 @@ pg_dump -h db.your-project.supabase.co \
 ### Local Development
 - Keep `.env` in `.gitignore`
 - Use test API keys when possible
-- Don't share `auth_info/`
+- Don't share `waha/sessions/` or `waha/.env`
 
 ### Production Deployment
 
@@ -155,9 +155,9 @@ If operating in EU or with EU users:
 
 ### If WhatsApp Session Is Compromised
 
-1. **Delete `auth_info/` directory**
+1. **Stop WAHA and delete `waha/sessions/`**
 2. **Unlink device** from WhatsApp → Linked Devices
-3. **Re-scan QR code** to create new session
+3. **Start WAHA and re-link** with `bash waha/qr-watch.sh` to create a new session
 4. **Check message logs** for unauthorized messages
 
 ### If Database Is Compromised
@@ -179,7 +179,7 @@ If you discover a security vulnerability:
 
 Before deploying to production:
 - [ ] All secrets in `.env` (not hardcoded)
-- [ ] `.env` and `auth_info/` in `.gitignore`
+- [ ] `.env`, `waha/.env` and `waha/sessions/` in `.gitignore`
 - [ ] Strong `API_KEY` generated (32+ characters)
 - [ ] Supabase RLS policies enabled
 - [ ] Rate limiting configured
@@ -211,6 +211,6 @@ npm outdated
 
 ## Additional Resources
 
-- [Baileys Security](https://github.com/WhiskeySockets/Baileys#security)
+- [WAHA Security](https://waha.devlike.pro/docs/how-to/security/)
 - [Supabase Security](https://supabase.com/docs/guides/database/postgres/security)
 - [OWASP API Security Top 10](https://owasp.org/www-project-api-security/)

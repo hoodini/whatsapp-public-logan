@@ -1,7 +1,10 @@
 /**
  * ElevenLabs Text-to-Speech Service
  * Converts text to natural-sounding speech for voice summaries
+ * Converts MP3 output to Opus/OGG for WhatsApp Android compatibility
  */
+
+import { mp3ToOpus } from '../utils/audioConverter';
 
 const ELEVENLABS_API_URL = 'https://api.elevenlabs.io/v1/text-to-speech';
 const DEFAULT_VOICE_ID = '3JZUpoTOGG7akwuTH0DK'; // Hebrew-friendly voice
@@ -49,7 +52,7 @@ function trimToCompleteSentence(text: string): string {
 /**
  * Convert text to speech using ElevenLabs API
  * @param text The text to convert to speech
- * @returns Audio buffer (mp3 format) or null on failure
+ * @returns Audio buffer (Opus/OGG format for WhatsApp) or null on failure
  */
 export async function textToSpeech(text: string): Promise<Buffer | null> {
   const apiKey = process.env.ELEVENLABS_API_KEY;
@@ -98,12 +101,18 @@ export async function textToSpeech(text: string): Promise<Buffer | null> {
     }
 
     const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    const mp3Buffer = Buffer.from(arrayBuffer);
 
-    console.log(`[ELEVENLABS] Generated ${buffer.length} bytes of audio`);
-    return buffer;
+    console.log(`[ELEVENLABS] Generated ${mp3Buffer.length} bytes of MP3 audio`);
+
+    // Convert MP3 to Opus/OGG for WhatsApp Android compatibility
+    console.log(`[ELEVENLABS] Converting MP3 to Opus/OGG for WhatsApp compatibility...`);
+    const opusBuffer = await mp3ToOpus(mp3Buffer);
+
+    console.log(`[ELEVENLABS] Conversion complete: ${opusBuffer.length} bytes of Opus/OGG audio`);
+    return opusBuffer;
   } catch (error) {
-    console.error('[ELEVENLABS] TTS request failed:', error);
+    console.error('[ELEVENLABS] TTS request or conversion failed:', error);
     return null;
   }
 }

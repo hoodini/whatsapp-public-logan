@@ -6,20 +6,21 @@
 import { getSupabaseClient, getMessagesWithLikes, savePendingResponse, getPendingResponses, deletePendingResponse, PendingResponse } from '../supabase';
 import { callGroq, buildMentionPrompt } from '../services/groq';
 import { isConnected, isStable, waitForStability, getSocket } from '../connection';
-import { ALLOWED_GROUPS } from '../config';
+import { ALLOWED_GROUPS, ADMIN_NUMBER, PUBLIC_RESPONSE_GROUP_IDS } from '../config';
 import { saveMessage } from '../supabase';
 import { WhatsAppMessage } from '../types';
 import { formatVoiceResponse } from '../services/whisper';
-import { proto } from '@whiskeysockets/baileys';
+import { WAMessageKey } from '../whatsapp';
 import { needsFreshData, searchTavily, formatTavilyResultsForPrompt, isAuthorizedForWebSearch, validateResponseSources, detectHallucinatedUrls, TavilySearchResult } from '../services/tavily';
 import { markdownToWhatsApp } from '../utils/formatting';
 import { callCopilotAgent, executeDirectCommand, isCopilotAgentEnabled, isCopilotAgentAvailable, getLandingPageTimeout, CopilotAgentOptions } from '../services/copilot-agent';
-import { shouldRouteToAgent, buildVideoPrompt, extractVideoDescription, buildLandingPagePrompt, extractLandingPageDescription, isFreeChatGroup } from '../utils/agent-triggers';
+import { shouldRouteToAgent, buildVideoPrompt, extractVideoDescription, buildLandingPagePrompt, extractLandingPageDescription, isFreeChatGroup, isAuthorizedAdmin } from '../utils/agent-triggers';
+import { answerOperator, isOperatorModeEnabled } from '../services/operator-agent';
 import { sendVideo, sendMedia, detectMediaType } from '../utils/media-sender';
 import { isCurrentlyShabbat, areGroupsAlreadyLocked } from '../shabbatLocker';
 
 // Type alias for message key
-type MessageKey = proto.IMessageKey;
+type MessageKey = WAMessageKey;
 
 // Rate limiting: track responses per user
 interface RateLimitEntry {
@@ -277,17 +278,11 @@ function getContextualLikeEmoji(messageBody: string): string {
   return '👍';
 }
 
-// Authorized admins who can trigger Logan responses in ANY group
-// Configured via MENTION_ADMIN_NUMBERS environment variable (comma-separated)
-const AUTHORIZED_ADMINS = new Set(
-  (process.env.MENTION_ADMIN_NUMBERS || process.env.AGENT_ADMIN_NUMBERS || '').split(',').map(n => n.trim()).filter(n => n)
-);
+// Authorized admin who can trigger Logan responses in ANY group
+const AUTHORIZED_ADMIN = ADMIN_NUMBER;
 
-// Groups where Logan responds to ALL users (not just admins)
-// Configured via MENTION_PUBLIC_GROUPS environment variable (comma-separated)
-const PUBLIC_RESPONSE_GROUPS = new Set(
-  (process.env.MENTION_PUBLIC_GROUPS || process.env.AGENT_PUBLIC_GROUPS || '').split(',').map(g => g.trim()).filter(g => g)
-);
+// Groups where Logan responds to ALL users (not just admin)
+const PUBLIC_RESPONSE_GROUPS = PUBLIC_RESPONSE_GROUP_IDS;
 
 /**
  * Check if a user is authorized to get Logan's response
@@ -298,12 +293,9 @@ const PUBLIC_RESPONSE_GROUPS = new Set(
  * - Other groups: respond ONLY to the authorized admin
  */
 async function isAuthorizedForResponse(groupId: string, senderNumber: string): Promise<boolean> {
-  // Normalize sender number
-  const normalizedSender = senderNumber.replace(/[^0-9]/g, '');
-
-  // Admin-only mode: only authorized admins can use Logan anywhere (groups + DMs)
+  // Admin-only mode: only the admin can use Logan anywhere (groups + DMs)
   if (process.env.ADMIN_ONLY_MODE === 'true') {
-    if (AUTHORIZED_ADMINS.has(normalizedSender)) {
+    if (senderNumber === AUTHORIZED_ADMIN) {
       console.log(`[MENTION] Authorized: admin ${senderNumber} (ADMIN_ONLY_MODE)`);
       return true;
     }
@@ -330,7 +322,7 @@ async function isAuthorizedForResponse(groupId: string, senderNumber: string): P
   }
 
   // Other groups - only allow the authorized admin
-  if (AUTHORIZED_ADMINS.has(normalizedSender)) {
+  if (senderNumber === AUTHORIZED_ADMIN) {
     console.log(`[MENTION] Authorized: admin ${senderNumber} in group ${groupId}`);
     return true;
   }
@@ -1208,7 +1200,13 @@ export async function handleMention(
 
       // Call Groq API - use free chat prompt for free chat groups
       const useFreeChatPrompt = isFreeChatGroup(groupId);
-      let response = await callGroq(prompt, useFreeChatPrompt);
+      // The verified admin gets operator mode: Logan answers with read-only tools that inspect
+      // his own status. It receives ONLY his own message (no group history, no web results); failure falls back to the normal path.
+      let response: string | null = null;
+      if (isAuthorizedAdmin(senderNumber) && isOperatorModeEnabled()) {
+        response = await answerOperator(message, { chatId: groupId, isGroup: groupId.endsWith('@g.us') });
+      }
+      if (!response) response = await callGroq(prompt, useFreeChatPrompt);
 
       console.log('[MENTION] DEBUG: LLM responded');
 
@@ -1510,7 +1508,13 @@ export async function handleVoiceMention(
 
       // Call Groq API - use free chat prompt for free chat groups
       const useFreeChatPrompt = isFreeChatGroup(groupId);
-      let response = await callGroq(prompt, useFreeChatPrompt);
+      // The verified admin gets operator mode: Logan answers with read-only tools that inspect
+      // his own status. It receives ONLY his own message (no group history, no web results); failure falls back to the normal path.
+      let response: string | null = null;
+      if (isAuthorizedAdmin(senderNumber) && isOperatorModeEnabled()) {
+        response = await answerOperator(transcription, { chatId: groupId, isGroup: groupId.endsWith('@g.us') });
+      }
+      if (!response) response = await callGroq(prompt, useFreeChatPrompt);
 
       console.log('[VOICE] DEBUG: LLM responded');
 

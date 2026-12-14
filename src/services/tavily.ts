@@ -1,24 +1,19 @@
 /**
  * Tavily Web Search Service
  * Provides real-time web search capabilities for fresh data queries
- * RESTRICTED: Can be limited to specific users/groups via TAVILY_ADMIN_NUMBERS and TAVILY_PUBLIC_GROUPS env vars
+ * RESTRICTED: Only available to admin and brain emoji group users
  * CACHED: Similar queries within TTL are served from Supabase cache
  */
 
 import { getSupabaseClient } from '../supabase';
+import { ADMIN_NUMBER, WEB_SEARCH_GROUP_ID } from '../config';
 
 const TAVILY_API_URL = 'https://api.tavily.com/search';
 const TAVILY_API_KEY = process.env.TAVILY_API_KEY || '';
 
-// Authorization: Admins who can use web search (configured via TAVILY_ADMIN_NUMBERS env var)
-const AUTHORIZED_ADMINS = new Set(
-  (process.env.TAVILY_ADMIN_NUMBERS || process.env.AGENT_ADMIN_NUMBERS || '').split(',').map(n => n.trim()).filter(n => n)
-);
-
-// Groups where all users can use web search (configured via TAVILY_PUBLIC_GROUPS env var)
-const PUBLIC_SEARCH_GROUPS = new Set(
-  (process.env.TAVILY_PUBLIC_GROUPS || process.env.AGENT_PUBLIC_GROUPS || '').split(',').map(g => g.trim()).filter(g => g)
-);
+// Authorization: Only these users can use web search
+const AUTHORIZED_ADMIN = ADMIN_NUMBER;
+const PUBLIC_RESPONSE_GROUP = WEB_SEARCH_GROUP_ID; // the group whose members may use web search
 
 // Cache configuration
 const CACHE_TTL_SECONDS = 2 * 60 * 60; // 2 hours - news results stay fresh for a while
@@ -151,29 +146,20 @@ const FRESH_DATA_PATTERNS = [
 /**
  * Check if a user is authorized to use Tavily web search
  * Rules:
- * - Admins (configured via TAVILY_ADMIN_NUMBERS): Always authorized (DMs and groups)
- * - Users in public search groups (configured via TAVILY_PUBLIC_GROUPS): Authorized when in those groups
- * - Everyone else: NOT authorized (unless no restrictions configured)
+ * - admin: Always authorized (DMs and groups)
+ * - Brain emoji group users: Authorized when in that group
+ * - Everyone else: NOT authorized
  */
 export function isAuthorizedForWebSearch(groupId: string, senderNumber: string): boolean {
-  // Normalize sender number for comparison
-  const normalizedSender = senderNumber.replace(/[^0-9]/g, '');
-
-  // Admins are always authorized
-  if (AUTHORIZED_ADMINS.has(normalizedSender)) {
+  // Admin is always authorized
+  if (AUTHORIZED_ADMIN && senderNumber === AUTHORIZED_ADMIN) {
     console.log(`[TAVILY] Authorized: admin ${senderNumber}`);
     return true;
   }
 
-  // If no restrictions configured, allow all users (default open access)
-  if (AUTHORIZED_ADMINS.size === 0 && PUBLIC_SEARCH_GROUPS.size === 0) {
-    console.log(`[TAVILY] Authorized: ${senderNumber} (no restrictions configured)`);
-    return true;
-  }
-
-  // Public search groups - all users authorized
-  if (groupId && PUBLIC_SEARCH_GROUPS.has(groupId)) {
-    console.log(`[TAVILY] Authorized: ${senderNumber} in public search group`);
+  // Brain emoji group - all users authorized
+  if (PUBLIC_RESPONSE_GROUP && groupId === PUBLIC_RESPONSE_GROUP) {
+    console.log(`[TAVILY] Authorized: ${senderNumber} in brain emoji group`);
     return true;
   }
 

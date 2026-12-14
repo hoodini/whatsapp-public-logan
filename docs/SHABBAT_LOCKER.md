@@ -62,15 +62,12 @@ SHABBAT_UNLOCK_OFFSET=30          # Unlock 30 minutes AFTER havdalah
 
 ## Monitored Groups
 
-Configure your groups via the `ALLOWED_GROUPS` environment variable (JSON array).
-
-Example:
-```json
-[
-  {"id":"120363XXXXXXXXXX@g.us","name":"Group 1"},
-  {"id":"120363YYYYYYYYYY@g.us","name":"Group 2"}
-]
-```
+| Group Name | Group ID |
+|------------|----------|
+| וייב קודינג | 120363000000000002@g.us |
+| הזדמנויות ומשרות | 120363000000000003@g.us |
+| למידת מכונה | 120363000000000004@g.us |
+| קבוצת הדיונים | 120363000000000001@g.us |
 
 ## API Endpoints
 
@@ -93,13 +90,13 @@ Returns:
 ### Manual Lock
 ```
 POST /api/group-lock
-Body: { "groupId": "YOUR_GROUP_ID@g.us" }
+Body: { "groupId": "120363000000000002@g.us" }
 ```
 
 ### Manual Unlock
 ```
 POST /api/group-unlock
-Body: { "groupId": "YOUR_GROUP_ID@g.us" }
+Body: { "groupId": "120363000000000002@g.us" }
 ```
 
 ## Edge Cases Handled

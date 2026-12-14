@@ -13,8 +13,7 @@ const COPILOT_AGENT_TIMEOUT = parseInt(process.env.COPILOT_AGENT_TIMEOUT || '120
 const COPILOT_AGENT_LANDING_PAGE_TIMEOUT = parseInt(process.env.COPILOT_AGENT_LANDING_PAGE_TIMEOUT || '720000', 10); // 12 minutes for landing pages (video + Opus 4.5 code gen + build + deploy + verification)
 
 // Path to the Copilot agent's public folder (for video files)
-// MUST be configured if using video generation features
-const COPILOT_AGENT_PUBLIC_PATH = process.env.COPILOT_AGENT_PUBLIC_PATH || '';
+const COPILOT_AGENT_PUBLIC_PATH = process.env.COPILOT_AGENT_PUBLIC_PATH || path.resolve(process.cwd(), 'agent-public');
 
 export interface CopilotAgentResponse {
   success: boolean;

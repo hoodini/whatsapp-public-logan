@@ -13,7 +13,7 @@ import { isConnected, isStable, getSocket } from '../connection';
 import { ALLOWED_GROUPS } from '../config';
 import { saveMessage } from '../supabase';
 import { WhatsAppMessage } from '../types';
-import { checkShabbatTimes } from '../shabbatLocker';
+import { checkShabbatTimes, areGroupsAlreadyLocked } from '../shabbatLocker';
 import { markdownToWhatsApp } from '../utils/formatting';
 import {
   canBroadcast,
@@ -528,7 +528,7 @@ async function sendVoiceMessage(groupId: string, audioBuffer: Buffer): Promise<b
   try {
     const result = await sock.sendMessage(groupId, {
       audio: audioBuffer,
-      mimetype: 'audio/mpeg',
+      mimetype: 'audio/ogg; codecs=opus',
       ptt: true // Push-to-talk (voice note)
     });
 
@@ -698,6 +698,16 @@ export async function runDailySummary(isErevShabbatSummary: boolean = false, for
   const summaryType = isErevShabbatSummary ? 'Erev Shabbat' : 'regular';
   const broadcastType = isErevShabbatSummary ? 'erev-shabbat-summary' : 'daily-summary';
 
+  // HARD GUARD: never send ANY summary while the groups are locked for
+  // Shabbat/Holiday. The Erev-Shabbat summary path below skips the
+  // isCurrentlyShabbat() check, so without this it would fire during a Yom Tov
+  // that runs straight into Shabbat (e.g. Shavuot). areGroupsAlreadyLocked()
+  // reads the persisted lock-state file written by the Shabbat locker.
+  if (!forceRun && areGroupsAlreadyLocked()) {
+    console.log(`[DAILY] Groups locked for Shabbat/Holiday - skipping ${summaryType} summary`);
+    return;
+  }
+
   // ATOMIC CHECK 1: In-memory lock (prevents concurrent runs in same process)
   if (summaryRunInProgress) {
     console.error(`[DAILY] Summary already running in-memory - BLOCKING duplicate trigger`);
@@ -778,8 +788,9 @@ export async function runDailySummary(isErevShabbatSummary: boolean = false, for
           return;
         }
       } catch (error) {
-        console.error('[DAILY] Error checking Shabbat status:', error);
-        // Continue with summary if we can't check Shabbat status
+        // Fail CLOSED: if we cannot confirm it is NOT Shabbat, do not send.
+        console.error('[DAILY] Error checking Shabbat status - skipping summary to be safe:', error);
+        return;
       }
     } else if (forceRun) {
       console.log('[DAILY] Force run enabled - bypassing Shabbat check');

@@ -229,7 +229,7 @@ async function sendVoiceMessage(groupId: string, audioBuffer: Buffer): Promise<b
   try {
     const result = await sock.sendMessage(groupId, {
       audio: audioBuffer,
-      mimetype: 'audio/mpeg',
+      mimetype: 'audio/ogg; codecs=opus',
       ptt: true
     });
 

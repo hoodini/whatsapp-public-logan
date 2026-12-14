@@ -19,7 +19,8 @@ export type BroadcastType =
   | 'daily-summary'
   | 'shabbat-lock'
   | 'shabbat-unlock'
-  | 'erev-shabbat-summary';
+  | 'erev-shabbat-summary'
+  | 'weekly-highlights';
 
 interface BroadcastRecord {
   id?: number;
@@ -39,6 +40,7 @@ const COOLDOWN_PERIODS: Record<BroadcastType, number> = {
   'shabbat-lock': 12 * 60 * 60 * 1000,  // 12 hours
   'shabbat-unlock': 12 * 60 * 60 * 1000, // 12 hours
   'erev-shabbat-summary': 30 * 60 * 1000, // 30 minutes
+  'weekly-highlights': 6 * 24 * 60 * 60 * 1000, // 6 days (prevent duplicates within the same week)
 };
 
 // Stale timeout - if "started" for longer than this, consider it crashed

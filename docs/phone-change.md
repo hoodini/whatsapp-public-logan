@@ -40,7 +40,8 @@ Remove the existing WhatsApp session:
 
 ```bash
 cd /path/to/logan
-rm -rf auth_info_baileys
+docker compose -f waha/docker-compose.yaml down
+rm -rf waha/sessions
 ```
 
 > **Warning**: This logs out the current WhatsApp session. The old number will no longer be connected to Logan.
@@ -80,10 +81,10 @@ npm start
 
 ### Step 5: Scan New QR Code
 
-1. Watch the terminal for the QR code to appear
+1. Start WAHA (`docker compose -f waha/docker-compose.yaml up -d`), run `bash waha/qr-watch.sh` and open `waha/media/qr/qr.html`
 2. Open WhatsApp on the **new phone number**
 3. Go to **Settings > Linked Devices > Link a Device**
-4. Scan the QR code displayed in the terminal
+4. Scan the QR code shown on that page
 5. Wait for "Connected!" message in the logs
 
 ### Step 6: Add New Number as Admin
@@ -143,9 +144,9 @@ curl http://localhost:7700/api/test-shabbat-unlock
 ### QR Code Not Appearing
 
 ```bash
-# Ensure auth folder is deleted
-ls -la auth_info_baileys
-# Should show "No such file or directory"
+# Ensure the old WAHA session is gone
+ls -la waha/sessions
+# Should be empty or missing
 
 # Restart Logan
 pm2 restart logan
@@ -176,8 +177,9 @@ pm2 restart logan
 ```bash
 # Complete phone change process
 pm2 stop logan
-rm -rf auth_info_baileys
+docker compose -f waha/docker-compose.yaml down && rm -rf waha/sessions
 nano .env  # Update BOT_PHONE_NUMBER
+docker compose -f waha/docker-compose.yaml up -d && bash waha/qr-watch.sh
 pm2 start logan
 # Scan QR code with new phone
 # Add as admin in all groups

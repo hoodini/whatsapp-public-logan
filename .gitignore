@@ -38,3 +38,15 @@ tmp_broadcast.json
 
 # Claude Code agent memory and settings
 .claude/
+
+# TG->WA channel relay state
+tg-relay-state.json
+
+# Deployment data - never commit
+waha/.env
+waha/sessions/
+waha/media/
+logan.config.json
+blacklist.json
+reports/
+*-state.json

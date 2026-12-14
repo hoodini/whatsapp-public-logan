@@ -146,13 +146,23 @@ function isLikelyShabbatByTimezone(): boolean {
 
 const SHABBAT_LOCK_LOCATION = process.env.SHABBAT_LOCK_LOCATION || '281184'; // Jerusalem
 const SHABBAT_UNLOCK_LOCATION = process.env.SHABBAT_UNLOCK_LOCATION || '294801'; // Haifa
-const SHABBAT_LOCK_OFFSET = parseInt(process.env.SHABBAT_LOCK_OFFSET || '-30', 10); // minutes
-const SHABBAT_UNLOCK_OFFSET = parseInt(process.env.SHABBAT_UNLOCK_OFFSET || '30', 10); // minutes
+const SHABBAT_LOCK_OFFSET = parseInt(process.env.SHABBAT_LOCK_OFFSET || '-40', 10); // minutes (lock 40 min before candle lighting)
+const SHABBAT_UNLOCK_OFFSET = parseInt(process.env.SHABBAT_UNLOCK_OFFSET || '40', 10); // minutes (unlock 40 min after havdalah)
 
 // Track scheduled timers for cleanup
 let scheduledLockTimer: NodeJS.Timeout | null = null;
 let scheduledUnlockTimer: NodeJS.Timeout | null = null;
 let dailyScheduleTimer: NodeJS.Timeout | null = null;
+
+// Callback to run after groups are unlocked (e.g., weekly highlights)
+let onUnlockCallback: (() => Promise<void>) | null = null;
+
+/**
+ * Register a callback to run after groups are unlocked at Motzai Shabbat
+ */
+export function setOnUnlockCallback(callback: () => Promise<void>): void {
+  onUnlockCallback = callback;
+}
 
 // Track which groups have been locked during this Shabbat period
 // Prevents duplicate lock messages on reconnects
@@ -163,6 +173,8 @@ interface HebcalItem {
   title: string;
   date: string;
   category: string;
+  subcat?: string;
+  yomtov?: boolean;
   hebrew?: string;
   memo?: string;
 }
@@ -185,6 +197,20 @@ let todaysUnlockTime: Date | null = null;
 // Store display times (Jerusalem times) for messages
 let candleLightingDisplay: string | null = null;
 let havdalahDisplay: string | null = null;
+
+// Hebrew name of the current Yom Tov, if today/tomorrow is a major holiday.
+// Used to word the lock message correctly (חג vs שבת). null = plain Shabbat.
+let todaysHolidayName: string | null = null;
+
+/**
+ * Get date string in YYYY-MM-DD format using Israel timezone
+ * Critical: Hebcal API returns dates with Israel timezone offsets (e.g., 2026-02-27T16:49:00+02:00)
+ * so we must compare against Israel local date, NOT UTC date.
+ * Without this, the 00:05 Israel daily check (22:05 UTC previous day) looks for the wrong date.
+ */
+function getIsraelDateString(date: Date = new Date()): string {
+  return date.toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
+}
 
 /**
  * Format a Date object to HH:MM string
@@ -218,7 +244,7 @@ async function fetchHebcalTimes(geonameid: string): Promise<HebcalResponse | nul
  * Returns the earliest candle lighting time for today
  */
 function getCandleLightingTime(data: HebcalResponse): Date | null {
-  const today = new Date().toISOString().split('T')[0];
+  const today = getIsraelDateString();
 
   // Find candle lighting events for today
   const candleLighting = data.items.filter(item =>
@@ -237,32 +263,78 @@ function getCandleLightingTime(data: HebcalResponse): Date | null {
 }
 
 /**
- * Extract havdalah time from Hebcal response
- * Returns the latest havdalah time for today or tomorrow (for two-day holidays)
+ * Extract havdalah time from Hebcal response.
+ *
+ * Normally the havdalah ending the upcoming Shabbat is today or tomorrow.
+ * But when a Yom Tov runs straight into Shabbat (e.g. Shavuot landing on a
+ * Friday — Erev-Yom-Tov through Motzei-Shabbat is one continuous locked block),
+ * the block-ending havdalah can be 2-3 days out. In that case the response
+ * still has a candle lighting for *today*, so we widen the search to the latest
+ * havdalah in the response (the /shabbat endpoint only returns the current
+ * block, so this never reaches into next week).
  */
 function getHavdalahTime(data: HebcalResponse): Date | null {
-  const today = new Date();
-  const tomorrow = new Date(today);
+  const now = new Date();
+  const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
 
-  const todayStr = today.toISOString().split('T')[0];
-  const tomorrowStr = tomorrow.toISOString().split('T')[0];
+  const todayStr = getIsraelDateString(now);
+  const tomorrowStr = getIsraelDateString(tomorrow);
 
-  // Find havdalah events for today or tomorrow
-  const havdalah = data.items.filter(item =>
-    item.category === 'havdalah' &&
-    (item.date.startsWith(todayStr) || item.date.startsWith(tomorrowStr))
+  const havdalahTimes = data.items
+    .filter(item => item.category === 'havdalah')
+    .map(item => new Date(item.date));
+
+  if (havdalahTimes.length === 0) {
+    return null;
+  }
+
+  // A candle lighting today means today starts a holiday/Shabbat block that
+  // may span multiple days — accept the latest havdalah in the response.
+  // Otherwise keep the conservative today/tomorrow window (normal behaviour).
+  const hasCandleLightingToday = data.items.some(item =>
+    item.category === 'candles' && item.date.startsWith(todayStr)
   );
 
-  if (havdalah.length === 0) {
+  const relevant = hasCandleLightingToday
+    ? havdalahTimes
+    : havdalahTimes.filter(d => {
+        const dStr = getIsraelDateString(d);
+        return dStr === todayStr || dStr === tomorrowStr;
+      });
+
+  if (relevant.length === 0) {
     return null;
   }
 
   // Get the latest havdalah time (for two-day holidays)
-  const times = havdalah.map(item => new Date(item.date));
-  return times.reduce((latest, current) =>
+  return relevant.reduce((latest, current) =>
     current > latest ? current : latest
   );
+}
+
+/**
+ * If today or tomorrow is a major Yom Tov, return its Hebrew name (e.g. "שבועות"),
+ * otherwise null. Used so the lock message says חג instead of שבת on holidays.
+ */
+function getTodaysHolidayName(data: HebcalResponse): string | null {
+  const now = new Date();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+
+  const todayStr = getIsraelDateString(now);
+  const tomorrowStr = getIsraelDateString(tomorrow);
+
+  const inWindow = (item: HebcalItem): boolean =>
+    item.category === 'holiday' &&
+    (item.date.startsWith(todayStr) || item.date.startsWith(tomorrowStr));
+
+  // Prefer the actual Yom Tov day; fall back to a major holiday entry.
+  const holiday =
+    data.items.find(item => inWindow(item) && item.yomtov === true) ||
+    data.items.find(item => inWindow(item) && item.subcat === 'major');
+
+  return holiday?.hebrew || null;
 }
 
 /**
@@ -337,8 +409,13 @@ export async function lockGroups(skipStabilityCheck: boolean = false): Promise<v
     console.log(`[${new Date().toISOString()}] [Shabbat] (${lockedGroupsThisShabbat.size} groups already locked, skipping those)`);
   }
 
-  // Build the lock message
-  const lockMessage = `קהילה יקרה, נועל לדיונים עד מוצ"ש.
+  // Build the lock message — holiday-aware wording (חג vs שבת)
+  const lockMessage = todaysHolidayName
+    ? `קהילה יקרה, נועל את הקבוצות לרגל ${todaysHolidayName}, עד מוצ"ש.
+🕯️ הדלקת נרות: ${candleLightingDisplay || 'N/A'}
+✨ פתיחה מחדש (מוצ"ש): ${havdalahDisplay || 'N/A'}
+חג שמח ושבת שלום! 🌾`
+    : `קהילה יקרה, נועל לדיונים עד מוצ"ש.
 🕯️ כניסת שבת והדלקת נרות: ${candleLightingDisplay || 'N/A'}
 ✨ יציאת השבת: ${havdalahDisplay || 'N/A'}
 שבת שלום!`;
@@ -490,6 +567,18 @@ export async function unlockGroups(skipStabilityCheck: boolean = false): Promise
   }
 
   console.log(`[${new Date().toISOString()}] [Shabbat] 🔓 Group unlocking complete (tracking reset)`);
+
+  // Trigger post-unlock callback (e.g., weekly highlights) after a delay
+  if (onUnlockCallback && success) {
+    console.log(`[${new Date().toISOString()}] [Shabbat] Scheduling post-unlock callback in 60s...`);
+    setTimeout(async () => {
+      try {
+        await onUnlockCallback!();
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] [Shabbat] Post-unlock callback error:`, err);
+      }
+    }, 60000); // 60s delay to let groups settle
+  }
 }
 
 /**
@@ -530,6 +619,7 @@ async function scheduleForToday(): Promise<void> {
   todaysUnlockTime = null;
   candleLightingDisplay = null;
   havdalahDisplay = null;
+  todaysHolidayName = null;
 
   console.log(`[${new Date().toISOString()}] [Shabbat] Lock location: ${lockData.location.city}`);
   console.log(`[${new Date().toISOString()}] [Shabbat] Unlock location: ${unlockData.location.city}`);
@@ -547,6 +637,9 @@ async function scheduleForToday(): Promise<void> {
   if (jerusalemHavdalah) {
     havdalahDisplay = formatTime(jerusalemHavdalah);
   }
+
+  // Detect whether this lock period is a Yom Tov (for holiday-aware messaging)
+  todaysHolidayName = getTodaysHolidayName(lockData);
 
   const now = new Date();
 
@@ -738,6 +831,18 @@ export function isCurrentlyShabbat(): boolean {
 
   const now = new Date();
 
+  // Layer 0: AUTHORITATIVE LOCK STATE.
+  // If the bot has locked the groups and the scheduled unlock time has not yet
+  // arrived, we are definitively inside a Shabbat/Holiday block. This is the
+  // source of truth for multi-day blocks (e.g. Shavuot running straight into
+  // Shabbat) where the per-day candle/havdalah times below would otherwise
+  // narrow the window and momentarily report "not Shabbat" mid-block.
+  const lockState = readLockState();
+  if (lockState.isLocked && lockState.unlockScheduledFor &&
+      now < new Date(lockState.unlockScheduledFor)) {
+    return true;
+  }
+
   // Layer 1+2: Use fetched or cached times (both set todaysLockTime/todaysUnlockTime)
   if (todaysLockTime && todaysUnlockTime) {
     return now >= todaysLockTime && now < todaysUnlockTime;
@@ -849,6 +954,7 @@ export async function checkIfCurrentlyShabbat(): Promise<void> {
       if (jerusalemHavdalah) {
         havdalahDisplay = formatTime(jerusalemHavdalah);
       }
+      todaysHolidayName = getTodaysHolidayName(lockData);
       todaysLockTime = lockTime;
       todaysUnlockTime = unlockTime;
 
@@ -863,6 +969,7 @@ export async function checkIfCurrentlyShabbat(): Promise<void> {
 
       // Set display times - candle lighting was yesterday so display may not be available
       todaysUnlockTime = unlockTime;
+      todaysHolidayName = getTodaysHolidayName(lockData);
       const jerusalemHavdalah = getHavdalahTime(lockData);
       if (jerusalemHavdalah) {
         havdalahDisplay = formatTime(jerusalemHavdalah);

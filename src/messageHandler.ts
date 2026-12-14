@@ -1,4 +1,4 @@
-import { WASocket, proto, downloadMediaMessage } from '@whiskeysockets/baileys';
+import { WhatsAppClient, downloadMessageMedia, isStaleMessage, WAMessage } from './whatsapp';
 import { WhatsAppMessage } from './types';
 import { ALLOWED_GROUP_IDS, ALLOWED_GROUPS, CONTENT_MESSAGE_TYPES } from './config';
 import { saveMessage, getConversationHistory } from './supabase';
@@ -10,8 +10,8 @@ import { handleMention, handleVoiceMention, isMentionResponseEnabled, logMention
 import { transcribeAudio, isVoiceTranscriptionEnabled, formatVoiceTranscription } from './services/whisper';
 import { isAuthorizedForVoice, containsLoganTrigger, removeLoganTrigger, isFreeChatGroup, containsLoganTextTrigger, removeLoganFromText, isTextTriggerAllowed } from './utils/agent-triggers';
 import { hasImage, downloadImage, cleanupImage, DownloadedImage } from './utils/image-downloader';
-
-type WAMessage = proto.IWebMessageInfo;
+import { tryHandleBlacklistCommand } from './features/blacklist-commands';
+import { maybeForwardChannelPost } from './features/wa-channel-inbound';
 
 /**
  * Extract the message type from a WhatsApp message
@@ -107,17 +107,17 @@ function getMessageBody(message: WAMessage): string | null {
   // Poll creation - extract question and options
   if (msg.pollCreationMessage) {
     const poll = msg.pollCreationMessage;
-    const options = poll.options?.map(o => o.optionName).join(', ') || '';
+    const options = poll.options?.map((o: any) => o.optionName).join(', ') || '';
     return `[poll] ${poll.name || ''}${options ? `: ${options}` : ''}`;
   }
   if (msg.pollCreationMessageV2) {
     const poll = msg.pollCreationMessageV2;
-    const options = poll.options?.map(o => o.optionName).join(', ') || '';
+    const options = poll.options?.map((o: any) => o.optionName).join(', ') || '';
     return `[poll] ${poll.name || ''}${options ? `: ${options}` : ''}`;
   }
   if (msg.pollCreationMessageV3) {
     const poll = msg.pollCreationMessageV3;
-    const options = poll.options?.map(o => o.optionName).join(', ') || '';
+    const options = poll.options?.map((o: any) => o.optionName).join(', ') || '';
     return `[poll] ${poll.name || ''}${options ? `: ${options}` : ''}`;
   }
 
@@ -463,7 +463,7 @@ function processMessage(message: WAMessage, chatId: string): WhatsAppMessage | n
   const body = getMessageBody(message);
   const fromMe = message.key.fromMe || false;
 
-  // Extract sender identifier - Baileys provides multiple fields:
+  // Extract sender identifier - the WhatsApp layer provides multiple fields:
   // - participantPn / senderPn: actual phone number (when available)
   // - participant: may be LID (internal ID) or phone number
   const keyAny = message.key as any;
@@ -543,7 +543,7 @@ function processMessage(message: WAMessage, chatId: string): WhatsAppMessage | n
 /**
  * Setup message event listener on the socket
  */
-export function setupMessageHandler(sock: WASocket): void {
+export function setupMessageHandler(sock: WhatsAppClient): void {
   console.log(`[${new Date().toISOString()}] Setting up message handler...`);
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -573,6 +573,9 @@ export function setupMessageHandler(sock: WASocket): void {
           console.log(`[${new Date().toISOString()}] [DEBUG] Skipping: no chatId`);
           continue;
         }
+
+        // WA channel -> Telegram + X (Yuval's own channel posts only; checks fromMe/relayed ids itself; no-op unless WA_INBOUND_ENABLED=true)
+        void maybeForwardChannelPost(sock, message);
 
         // Skip messages from the bot itself
         if (message.key.fromMe) {
@@ -627,11 +630,20 @@ export function setupMessageHandler(sock: WASocket): void {
 
         // Spam detection (only for groups, not channels - only admins can post in channels)
         if (isGroup && !isChannel && processedMessage.body) {
-          const spamCheck = await checkForSpam(processedMessage.body, chatId);
+          const spamCheck = await checkForSpam(
+            processedMessage.body,
+            chatId,
+            processedMessage.sender_number,
+            message.key.participant || null,
+            sock,
+            message,
+          );
 
           if (spamCheck.isSpam) {
-            // Get participant JID for removal
+            // Get participant JID for removal (may be LID format);
+            // participantPn is the real phone-number JID when available
             const participantJid = message.key.participant || '';
+            const participantPn = (message.key as any).participantPn || null;
 
             const spamAction = await handleSpamMessage(
               sock,
@@ -640,7 +652,8 @@ export function setupMessageHandler(sock: WASocket): void {
               participantJid,
               spamCheck.reason || 'unknown',
               spamCheck.matchedContent,
-              spamCheck.confidence
+              spamCheck.confidence,
+              participantPn
             );
 
             // If spam was handled (not skipped due to admin/whitelist), skip saving this message
@@ -664,6 +677,13 @@ export function setupMessageHandler(sock: WASocket): void {
         const saveResult = await saveMessage(processedMessage);
         if (isDM) {
           console.log(`[${new Date().toISOString()}] [DEBUG] DM save result: ${saveResult ? 'SUCCESS' : 'FAILED'}`);
+        }
+
+        // Delivered long after it was sent (queued while WhatsApp was offline):
+        // it has been spam-checked and saved above, but it gets no reply.
+        if (isStaleMessage(message)) {
+          console.log(`[${new Date().toISOString()}] [DEBUG] Stale message (delivered late) - moderated and saved, no reply`);
+          continue;
         }
 
         // Determine if webhook should be triggered
@@ -691,7 +711,7 @@ export function setupMessageHandler(sock: WASocket): void {
 
           try {
             // Download the audio
-            const audioBuffer = await downloadMediaMessage(message, 'buffer', {}) as Buffer;
+            const audioBuffer = await downloadMessageMedia(message) as Buffer;
 
             if (!audioBuffer || audioBuffer.length === 0) {
               console.error(`[${new Date().toISOString()}] [VOICE] Failed to download audio`);
@@ -726,6 +746,18 @@ export function setupMessageHandler(sock: WASocket): void {
                   : transcriptionResult.text;
 
                 console.log(`[${new Date().toISOString()}] [VOICE] Processing query: "${actualQuery.substring(0, 50)}${actualQuery.length > 50 ? '...' : ''}"`);
+
+                // Voice commands go through the same deterministic blacklist
+                // layer as text (no mentions in voice - phone numbers only)
+                const voiceBlacklistHandled = await tryHandleBlacklistCommand(sock, {
+                  chatId,
+                  senderNumber: processedMessage.sender_number || '',
+                  senderJid: message.key.participant || null,
+                  senderPn: (message.key as any).participantPn || null,
+                  text: actualQuery,
+                  messageKey: message.key,
+                });
+                if (voiceBlacklistHandled) continue;
 
                 // Handle AI response for voice message
                 if (isMentionResponseEnabled()) {
@@ -791,6 +823,21 @@ export function setupMessageHandler(sock: WASocket): void {
         if (shouldTriggerWebhook) {
           const triggerType = isDM ? 'DM' : (botMentioned ? 'mentioned' : (replyToBot ? 'reply' : 'text-trigger'));
           console.log(`[${new Date().toISOString()}] Bot ${triggerType} ${isDM ? 'from' : 'in'} ${processedMessage.chat_name || 'DM'} by ${processedMessage.sender_name || processedMessage.sender_number}`);
+
+          // Deterministic admin blacklist commands run BEFORE the webhook and
+          // the LLM - the model used to "agree" to blacklist changes it has no
+          // ability to make. Only authorized admins ever reach execution.
+          const blacklistHandled = await tryHandleBlacklistCommand(sock, {
+            chatId,
+            senderNumber: processedMessage.sender_number || '',
+            senderJid: message.key.participant || null,
+            senderPn: (message.key as any).participantPn || null,
+            text: processedMessage.body || '',
+            mentionedJids,
+            replyToParticipant,
+            messageKey: message.key,
+          });
+          if (blacklistHandled) continue;
 
           // Get quoted message text (if this is a reply)
           const quotedMessage = getQuotedMessageText(message) || undefined;

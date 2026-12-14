@@ -1,13 +1,30 @@
 import { LOGAN_SYSTEM_PROMPT, LOGAN_FREE_CHAT_PROMPT } from '../prompts/logan';
 
-// Groq API (Primary)
+/**
+ * Logan's chat LLM chain (2026-07-22): Claude Sonnet 4.6 is PRIMARY - the
+ * previous primary (Groq openai/gpt-oss-120b) produced poor Hebrew. Fallback
+ * order: Claude -> Gemini -> Groq. Groq stays as the last resort so Logan is
+ * never mute even if both paid APIs are down.
+ *
+ * The exported function keeps its historical name callGroq() - every call
+ * site (mention-response) uses it and the name is not worth the churn.
+ */
+
+// Claude (Primary). Sonnet 5: on this model omitting `thinking` runs ADAPTIVE
+// thinking by default - we disable it explicitly to keep chat replies fast and
+// stop thinking tokens from eating the small max_tokens budget.
+const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages';
+const DEFAULT_CLAUDE_MODEL = 'claude-sonnet-5';
+
+// Gemini (Fallback #1)
+const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+
+// Groq (Fallback #2 - last resort)
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL_PRIMARY = 'openai/gpt-oss-120b';
 const GROQ_MODEL_FALLBACK = 'openai/gpt-oss-20b';
 
-// Claude API (Fallback)
-const CLAUDE_API_URL = 'https://api.anthropic.com/v1/messages';
-const CLAUDE_MODEL = 'claude-sonnet-4-20250514';
+const MAX_RESPONSE_TOKENS = 1024;
 
 interface GroqMessage {
   role: 'system' | 'user' | 'assistant';
@@ -27,6 +44,20 @@ interface ClaudeResponse {
     type: string;
     text: string;
   }>;
+  stop_reason?: string;
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string }>;
+    };
+  }>;
+}
+
+/** Remove CJK characters that smaller models sometimes hallucinate. */
+function sanitize(content: string): string {
+  return content.replace(/[一-鿿㐀-䶿　-〿＀-￯]/g, '').trim();
 }
 
 /**
@@ -34,6 +65,7 @@ interface ClaudeResponse {
  */
 async function callClaudeWithPrompt(
   apiKey: string,
+  model: string,
   systemPrompt: string,
   userPrompt: string
 ): Promise<{ success: boolean; content: string | null; error?: string }> {
@@ -46,10 +78,11 @@ async function callClaudeWithPrompt(
         'content-type': 'application/json'
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model,
         system: systemPrompt,
         messages: [{ role: 'user', content: userPrompt }],
-        max_tokens: 800
+        max_tokens: MAX_RESPONSE_TOKENS,
+        thinking: { type: 'disabled' }
       })
     });
 
@@ -60,20 +93,58 @@ async function callClaudeWithPrompt(
 
     const data = await response.json() as ClaudeResponse;
 
-    if (!data.content || data.content.length === 0) {
-      return { success: false, content: null, error: 'No content in response' };
+    if (data.stop_reason === 'refusal') {
+      return { success: false, content: null, error: 'Claude refused the request' };
     }
 
-    const textContent = data.content.find(c => c.type === 'text');
+    const textContent = (data.content || []).find(c => c.type === 'text');
     if (!textContent?.text) {
       return { success: false, content: null, error: 'No text content in response' };
     }
 
-    // Sanitize response: remove CJK characters that the model might hallucinate
-    let content = textContent.text;
-    content = content.replace(/[\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF00-\uFFEF]/g, '').trim();
+    return { success: true, content: sanitize(textContent.text) };
+  } catch (error) {
+    return { success: false, content: null, error: String(error) };
+  }
+}
 
-    return { success: true, content };
+/**
+ * Call Gemini API (REST, no SDK dependency) with system instruction
+ */
+async function callGeminiWithPrompt(
+  apiKey: string,
+  model: string,
+  systemPrompt: string,
+  userPrompt: string
+): Promise<{ success: boolean; content: string | null; error?: string }> {
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'x-goog-api-key': apiKey,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: MAX_RESPONSE_TOKENS }
+      })
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      return { success: false, content: null, error: `API error ${response.status}: ${errorText.substring(0, 300)}` };
+    }
+
+    const data = await response.json() as GeminiResponse;
+    const text = data.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+
+    if (!text.trim()) {
+      return { success: false, content: null, error: 'No text content in response' };
+    }
+
+    return { success: true, content: sanitize(text) };
   } catch (error) {
     return { success: false, content: null, error: String(error) };
   }
@@ -94,7 +165,7 @@ async function callGroqWithModel(
       body: JSON.stringify({
         model,
         messages,
-        max_tokens: 800
+        max_tokens: MAX_RESPONSE_TOKENS
       })
     });
 
@@ -109,12 +180,7 @@ async function callGroqWithModel(
       return { success: false, content: null, error: 'No choices in response' };
     }
 
-    // Sanitize response: remove CJK characters that the model might hallucinate
-    let content = data.choices[0].message.content;
-    // Remove Chinese/Japanese/Korean characters (keep Hebrew, English, numbers, punctuation, emojis)
-    content = content.replace(/[\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F\uFF00-\uFFEF]/g, '').trim();
-
-    return { success: true, content };
+    return { success: true, content: sanitize(data.choices[0].message.content) };
   } catch (error) {
     return { success: false, content: null, error: String(error) };
   }
@@ -122,7 +188,10 @@ async function callGroqWithModel(
 
 export async function callGroq(userPrompt: string, useFreeChatPrompt: boolean = false): Promise<string | null> {
   const claudeApiKey = process.env.ANTHROPIC_API_KEY;
+  const geminiApiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   const groqApiKey = process.env.GROQ_API_KEY;
+  const claudeModel = process.env.LOGAN_CLAUDE_MODEL || DEFAULT_CLAUDE_MODEL;
+  const geminiModel = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
 
   // Check if global free chat mode is enabled
   // Make check robust: trim whitespace, case-insensitive
@@ -132,69 +201,73 @@ export async function callGroq(userPrompt: string, useFreeChatPrompt: boolean = 
   // IMPORTANT: Global free chat mode OVERRIDES everything
   const shouldUseFreeChatPrompt = globalFreeChatMode || useFreeChatPrompt;
 
-  // DEBUG: Always log which prompt is being used
-  console.log(`[LOGAN] ========================================`);
-  console.log(`[LOGAN] LOGAN_FREE_CHAT_MODE = "${process.env.LOGAN_FREE_CHAT_MODE}" → parsed: "${envValue}"`);
-  console.log(`[LOGAN] globalFreeChatMode = ${globalFreeChatMode}, useFreeChatPrompt param = ${useFreeChatPrompt}`);
-  console.log(`[LOGAN] FINAL: shouldUseFreeChatPrompt = ${shouldUseFreeChatPrompt}`);
-
   const systemPrompt = shouldUseFreeChatPrompt ? LOGAN_FREE_CHAT_PROMPT : LOGAN_SYSTEM_PROMPT;
 
-  // Log which prompt is being used with clear indication
   if (shouldUseFreeChatPrompt) {
     const reason = globalFreeChatMode ? 'GLOBAL env override' : 'free chat group';
-    console.log(`[LOGAN] ✓✓✓ USING FREE CHAT PROMPT (${reason})`);
+    console.log(`[LOGAN] Using FREE CHAT prompt (${reason})`);
   } else {
-    console.log(`[LOGAN] ✗✗✗ WARNING: Using RESTRICTED prompt!`);
+    console.log(`[LOGAN] Using RESTRICTED prompt`);
   }
-  console.log(`[LOGAN] ========================================`);
+
+  // 1. PRIMARY: Claude - best Hebrew quality
+  if (claudeApiKey) {
+    console.log(`[LOGAN] Trying primary: Claude (${claudeModel})`);
+    const claudeResult = await callClaudeWithPrompt(claudeApiKey, claudeModel, systemPrompt, userPrompt);
+
+    if (claudeResult.success && claudeResult.content) {
+      console.log(`[LOGAN] Claude primary succeeded`);
+      return claudeResult.content;
+    }
+
+    console.log(`[LOGAN] Claude primary failed: ${claudeResult.error}`);
+  } else {
+    console.log(`[LOGAN] ANTHROPIC_API_KEY not configured, skipping Claude`);
+  }
+
+  // 2. FALLBACK: Gemini
+  if (geminiApiKey) {
+    console.log(`[LOGAN] Trying fallback: Gemini (${geminiModel})`);
+    const geminiResult = await callGeminiWithPrompt(geminiApiKey, geminiModel, systemPrompt, userPrompt);
+
+    if (geminiResult.success && geminiResult.content) {
+      console.log(`[LOGAN] Gemini fallback succeeded`);
+      return geminiResult.content;
+    }
+
+    console.log(`[LOGAN] Gemini fallback failed: ${geminiResult.error}`);
+  } else {
+    console.log(`[LOGAN] GEMINI_API_KEY not configured, skipping Gemini`);
+  }
+
+  // 3. LAST RESORT: Groq (the old primary) - keeps Logan alive if both paid APIs are down
+  if (!groqApiKey) {
+    console.error('[LOGAN] All models failed and GROQ_API_KEY not configured');
+    return null;
+  }
 
   const messages: GroqMessage[] = [
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt }
   ];
 
-  // Try Groq first (Primary) - faster and cheaper
-  if (groqApiKey) {
-    console.log(`[LOGAN] Trying primary: Groq (${GROQ_MODEL_PRIMARY})`);
-    const primaryResult = await callGroqWithModel(groqApiKey, messages, GROQ_MODEL_PRIMARY);
+  console.log(`[LOGAN] Trying last resort: Groq (${GROQ_MODEL_PRIMARY})`);
+  const primaryResult = await callGroqWithModel(groqApiKey, messages, GROQ_MODEL_PRIMARY);
 
-    if (primaryResult.success && primaryResult.content) {
-      console.log(`[LOGAN] Groq primary succeeded`);
-      return primaryResult.content;
-    }
-
-    console.log(`[LOGAN] Groq primary failed: ${primaryResult.error}`);
-    console.log(`[LOGAN] Trying Groq secondary model: ${GROQ_MODEL_FALLBACK}`);
-
-    // Try Groq secondary model
-    const secondaryResult = await callGroqWithModel(groqApiKey, messages, GROQ_MODEL_FALLBACK);
-
-    if (secondaryResult.success && secondaryResult.content) {
-      console.log(`[LOGAN] Groq secondary succeeded`);
-      return secondaryResult.content;
-    }
-
-    console.log(`[LOGAN] Groq secondary failed: ${secondaryResult.error}`);
-  } else {
-    console.log(`[LOGAN] GROQ_API_KEY not configured, skipping Groq`);
+  if (primaryResult.success && primaryResult.content) {
+    console.log(`[LOGAN] Groq succeeded`);
+    return primaryResult.content;
   }
 
-  // Fallback to Claude
-  if (!claudeApiKey) {
-    console.error('[LOGAN] ANTHROPIC_API_KEY not configured, no fallback available');
-    return null;
+  console.log(`[LOGAN] Groq failed: ${primaryResult.error}, trying ${GROQ_MODEL_FALLBACK}`);
+  const secondaryResult = await callGroqWithModel(groqApiKey, messages, GROQ_MODEL_FALLBACK);
+
+  if (secondaryResult.success && secondaryResult.content) {
+    console.log(`[LOGAN] Groq secondary succeeded`);
+    return secondaryResult.content;
   }
 
-  console.log(`[LOGAN] Trying fallback: Claude (${CLAUDE_MODEL})`);
-  const claudeResult = await callClaudeWithPrompt(claudeApiKey, systemPrompt, userPrompt);
-
-  if (claudeResult.success && claudeResult.content) {
-    console.log(`[LOGAN] Claude fallback succeeded`);
-    return claudeResult.content;
-  }
-
-  console.error(`[LOGAN] All models failed. Last error: ${claudeResult.error}`);
+  console.error(`[LOGAN] All models failed. Last error: ${secondaryResult.error}`);
   return null;
 }
 

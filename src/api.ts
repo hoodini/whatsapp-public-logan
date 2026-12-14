@@ -1,5 +1,5 @@
 import express, { Request, Response, NextFunction } from 'express';
-import { getSocket, isConnected, isStable } from './connection';
+import { getSocket, isConnected, isStable, getConnectionStats } from './connection';
 import { ALLOWED_GROUPS } from './config';
 import { saveMessage } from './supabase';
 import { WhatsAppMessage } from './types';
@@ -8,6 +8,17 @@ import { runDailySummary, isDailySummaryEnabled, processGroupSummary, isSummaryI
 import { sendBroadcast } from './features/broadcast';
 import { textToSpeech, isElevenLabsEnabled } from './services/elevenlabs';
 import { markdownToWhatsApp } from './utils/formatting';
+import {
+  getAllBlacklistEntries,
+  getBlacklistStats,
+  getHotPrefixes,
+  addToBlacklist,
+  removeFromBlacklist,
+  sweepAllGroupsForBlacklisted,
+  unblockUser,
+  restoreWronglyRemovedMembers,
+  executeReAddPlan,
+} from './blacklist';
 
 const app = express();
 app.use(express.json());
@@ -255,6 +266,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
     whatsapp: stable ? 'stable' : (connected ? 'connected' : 'disconnected'),
+    waha: getConnectionStats(),
     queue: {
       size: queueSize,
       processing: processing
@@ -391,7 +403,7 @@ app.post('/api/send-to-all-groups', async (req: Request, res: Response) => {
           console.log(`[${new Date().toISOString()}] [TTS] Sending voice note to ${group.name}...`);
           const result = await sock.sendMessage(group.id, {
             audio: audioBuffer,
-            mimetype: 'audio/mpeg',
+            mimetype: 'audio/ogg; codecs=opus',
             ptt: true // Push-to-talk (voice note)
           });
 
@@ -563,7 +575,7 @@ app.get('/api/test-lock/:groupId', async (req: Request, res: Response) => {
 });
 
 // Lock a group (announcement mode - admins only can post)
-// POST body: { "groupId": "YOUR_GROUP_ID@g.us" }
+// POST body: { "groupId": "120363000000000001@g.us" }
 app.post('/api/group-lock', async (req: Request, res: Response) => {
   const { groupId } = req.body;
 
@@ -592,7 +604,7 @@ app.post('/api/group-lock', async (req: Request, res: Response) => {
 });
 
 // Unlock a group (everyone can post)
-// POST body: { "groupId": "YOUR_GROUP_ID@g.us" }
+// POST body: { "groupId": "120363000000000001@g.us" }
 app.post('/api/group-unlock', async (req: Request, res: Response) => {
   const { groupId } = req.body;
 
@@ -734,6 +746,16 @@ app.get('/api/summary/:groupId', async (req: Request, res: Response) => {
     return;
   }
 
+  // Block summaries during Shabbat/Holiday
+  if (process.env.SHABBAT_ENABLED === 'true' && (isCurrentlyShabbat() || areGroupsAlreadyLocked())) {
+    console.log(`[${new Date().toISOString()}] 🕯️ SHABBAT MODE - Blocking summary API call for ${groupId}`);
+    res.status(403).json({
+      success: false,
+      error: 'Blocked: Shabbat/Holiday mode active - no summaries allowed'
+    });
+    return;
+  }
+
   // Check cooldown FIRST (persistent, survives restarts/crashes)
   const cooldown = isGroupInCooldown(groupId);
   if (cooldown.inCooldown) {
@@ -768,6 +790,129 @@ app.get('/api/summary/:groupId', async (req: Request, res: Response) => {
   processGroupSummary(groupId, group.name).catch(err => {
     console.error(`[${new Date().toISOString()}] [Summary] Error for ${group.name}:`, err);
   });
+});
+
+// Delete a previously sent message (delete-for-everyone).
+// Works only for messages the bot itself sent (fromMe) or when the bot is group admin.
+// POST body: { "groupId": "...@g.us", "messageId": "3EB0..." }
+app.post('/api/delete-message', async (req: Request, res: Response) => {
+  const { groupId, messageId } = req.body;
+
+  if (!groupId || !messageId) {
+    res.status(400).json({ success: false, error: 'groupId and messageId are required' });
+    return;
+  }
+
+  const sock = getSocket();
+  if (!sock || !isStable()) {
+    res.status(503).json({ success: false, error: 'WhatsApp not connected' });
+    return;
+  }
+
+  try {
+    await sock.sendMessage(groupId, {
+      delete: { remoteJid: groupId, fromMe: true, id: messageId },
+    });
+    console.log(`[${new Date().toISOString()}] [DeleteMessage] ✓ Deleted ${messageId} in ${groupId}`);
+    res.json({ success: true, groupId, messageId });
+  } catch (error) {
+    const errorMsg = error instanceof Error ? error.message : 'Unknown error';
+    console.error(`[${new Date().toISOString()}] [DeleteMessage] ✗ Failed:`, errorMsg);
+    res.status(500).json({ success: false, error: errorMsg });
+  }
+});
+
+// Find and delete a sender's messages whose keys were never stored (spam
+// messages are not saved to Supabase, so a failed enforcement loses the key).
+// Searches the messages WAHA has stored for the group, matches the sender by
+// any identifier form, and deletes each hit with its real key.
+// POST /api/purge-sender-messages
+// { groupId, senderIds: string[], anchor?: { timestamp }, hours?, count? }
+//   anchor.timestamp (unix seconds): only messages at or before this time; default now
+//   hours: how far back to look from the anchor; default 48
+//   count: max stored messages to scan; default 500, max 2000
+app.post('/api/purge-sender-messages', async (req: Request, res: Response) => {
+  const { groupId, senderIds, anchor, count, hours } = req.body || {};
+  if (!groupId || !Array.isArray(senderIds) || senderIds.length === 0) {
+    res.status(400).json({ success: false, error: 'groupId and senderIds[] are required' });
+    return;
+  }
+
+  const sock = getSocket();
+  if (!sock || !isStable()) {
+    res.status(503).json({ success: false, error: 'WhatsApp not connected' });
+    return;
+  }
+
+  const digits = (s: string | null | undefined) => (s || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+  const targets = new Set(senderIds.map((s: string) => digits(s)).filter(Boolean));
+  const isTarget = (key: any) =>
+    [key?.participant, key?.participantAlt, key?.participantPn, key?.participantLid].some(j => j && targets.has(digits(j)));
+
+  const toTimestamp = Number(anchor?.timestamp) || Math.floor(Date.now() / 1000);
+  const fromTimestamp = toTimestamp - Math.max(1, Number(hours) || 48) * 3600;
+  const limit = Math.min(Math.max(Number(count) || 500, 1), 2000);
+
+  let scanned = 0;
+  let found: any[] = [];
+  try {
+    const stored = await sock.fetchStoredMessages(groupId, { limit, fromTimestamp, toTimestamp });
+    scanned = stored.length;
+    found = stored.filter(m => !m.key.fromMe && isTarget(m.key));
+  } catch (error) {
+    res.status(500).json({ success: false, error: error instanceof Error ? error.message : 'Unknown error' });
+    return;
+  }
+
+  const results = [];
+  for (const m of found) {
+    try {
+      await sock.sendMessage(groupId, { delete: m.key });
+      console.log(`[${new Date().toISOString()}] [PurgeSender] ✓ Deleted ${m.key.id} in ${groupId}`);
+      results.push({ id: m.key.id, deleted: true });
+    } catch (error) {
+      results.push({ id: m.key.id, deleted: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  res.json({ success: true, scanned, matched: found.length, results });
+});
+
+// Diagnostic: dump group metadata so we can see bot's admin status + announce mode.
+// GET /api/group-info/:groupId
+app.get('/api/group-info/:groupId', async (req: Request, res: Response) => {
+  const groupId = req.params.groupId as string;
+
+  const sock = getSocket();
+  if (!sock || !isStable()) {
+    res.status(503).json({ success: false, error: 'WhatsApp not connected' });
+    return;
+  }
+
+  try {
+    const meta = await sock.groupMetadata(groupId);
+    const botUser = (sock as any).user || {};
+    const admins = meta.participants
+      .filter(p => p.admin === 'admin' || p.admin === 'superadmin')
+      .map(p => ({ id: p.id, admin: p.admin }));
+
+    const includeParticipants = req.query.participants === '1';
+
+    res.json({
+      success: true,
+      groupId,
+      subject: meta.subject,
+      announce: (meta as any).announce ?? null,
+      restrict: (meta as any).restrict ?? null,
+      participantCount: meta.participants.length,
+      botUser: { id: botUser.id || null, lid: botUser.lid || null, name: botUser.name || null },
+      admins,
+      ...(includeParticipants ? { participants: meta.participants } : {}),
+    });
+  } catch (error) {
+    const errorMsg = error instanceof Error ? error.message : 'Unknown error';
+    res.status(500).json({ success: false, error: errorMsg });
+  }
 });
 
 // Broadcast message to all monitored groups
@@ -812,17 +957,191 @@ app.post('/api/broadcast', async (req: Request, res: Response) => {
 });
 
 // ============================================================================
+// BLACKLIST MANAGEMENT
+// ============================================================================
+
+// GET /api/blacklist - full blacklist + prefix correlation stats
+app.get('/api/blacklist', (req: Request, res: Response) => {
+  try {
+    const stats = getBlacklistStats();
+    res.json({
+      success: true,
+      stats,
+      entries: getAllBlacklistEntries(),
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// GET /api/blacklist/correlations - hot prefix clusters only
+app.get('/api/blacklist/correlations', (req: Request, res: Response) => {
+  try {
+    res.json({ success: true, hotPrefixes: getHotPrefixes() });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// POST /api/blacklist - add a number/JID and sweep it out of every group
+// Body: { id: "972501234567" | "...@s.whatsapp.net" | "...@lid", reason?: string }
+app.post('/api/blacklist', async (req: Request, res: Response) => {
+  try {
+    const { id, reason } = req.body;
+    if (!id || typeof id !== 'string') {
+      res.status(400).json({ success: false, error: 'Missing required field: id' });
+      return;
+    }
+
+    const { entry, isNew } = addToBlacklist({
+      jid: id,
+      source: 'manual',
+      reason: reason || 'manually blacklisted via API',
+    });
+
+    if (!entry) {
+      res.status(400).json({ success: false, error: 'Could not blacklist this id (invalid or whitelisted)' });
+      return;
+    }
+
+    // Enforce immediately across all groups (background)
+    const sock = getSocket();
+    if (sock && isStable()) {
+      sweepAllGroupsForBlacklisted(sock, 'manual API add').catch(err =>
+        console.error(`[${new Date().toISOString()}] API-triggered sweep failed:`, err)
+      );
+    }
+
+    res.json({ success: true, isNew, entry, sweepStarted: !!(sock && isStable()) });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// DELETE /api/blacklist/:id - un-blacklist a number (false positive recovery)
+// Also unblocks every known JID form of the user on WhatsApp (best-effort).
+app.delete('/api/blacklist/:id', async (req: Request, res: Response) => {
+  try {
+    const removedEntry = removeFromBlacklist(req.params.id as string);
+    if (!removedEntry) {
+      res.status(404).json({ success: false, error: 'Not found in blacklist' });
+      return;
+    }
+
+    let unblocked = false;
+    const sock = getSocket();
+    if (sock && isStable()) {
+      await unblockUser(sock, removedEntry);
+      unblocked = true;
+    }
+
+    res.json({ success: true, unblocked, entry: removedEntry });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// POST /api/blacklist/restore-weak - undo enforcement removals of users whose
+// only evidence is a join-request rejection: un-blacklist, unblock, re-add to
+// the groups they were removed from, and send an apology DM.
+app.post('/api/blacklist/restore-weak', async (req: Request, res: Response) => {
+  try {
+    const sock = getSocket();
+    if (!sock || !isStable()) {
+      res.status(503).json({ success: false, error: 'WhatsApp not connected' });
+      return;
+    }
+    // Long-running (rate-limited adds + DMs) - respond immediately
+    restoreWronglyRemovedMembers(sock)
+      .then(result => console.log(`[${new Date().toISOString()}] Restore finished: ${result.restoredUsers.length} restored`))
+      .catch(err => console.error(`[${new Date().toISOString()}] Restore failed:`, err));
+    res.json({ success: true, message: 'Restore started. Check logs and reports/removals/ for the report.' });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// POST /api/blacklist/execute-readd - run reports/removals/readd-plan.json:
+// physically re-add wrongly-removed users by phone JID (native invite card
+// fallback for privacy-blocked adds) + apology DM without links.
+app.post('/api/blacklist/execute-readd', async (req: Request, res: Response) => {
+  try {
+    const sock = getSocket();
+    if (!sock || !isStable()) {
+      res.status(503).json({ success: false, error: 'WhatsApp not connected' });
+      return;
+    }
+    executeReAddPlan(getSocket)
+      .then(s => console.log(`[${new Date().toISOString()}] Re-add finished: ${s.added} added, ${s.inviteCardSent} cards, ${s.failed.length} failed`))
+      .catch(err => console.error(`[${new Date().toISOString()}] Re-add failed:`, err));
+    res.json({ success: true, message: 'Re-add started (slow-paced, ~15 min). Check logs and reports/removals/.' });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// POST /api/blacklist/sweep - run a cross-group enforcement sweep now
+app.post('/api/blacklist/sweep', async (req: Request, res: Response) => {
+  try {
+    const sock = getSocket();
+    if (!sock || !isStable()) {
+      res.status(503).json({ success: false, error: 'WhatsApp not connected' });
+      return;
+    }
+    // Run in background - sweeps take a while (rate-limited removals)
+    sweepAllGroupsForBlacklisted(sock, 'manual API sweep').catch(err =>
+      console.error(`[${new Date().toISOString()}] API-triggered sweep failed:`, err)
+    );
+    res.json({ success: true, message: 'Sweep started. Check logs for results.' });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      error: error instanceof Error ? error.message : 'Unknown error occurred'
+    });
+  }
+});
+
+// ============================================================================
 // SERVER STARTUP
 // ============================================================================
 
 export function startApiServer(): void {
   const port = parseInt(process.env.API_PORT || '7700', 10);
 
-  app.listen(port, () => {
+  const server = app.listen(port, () => {
     console.log(`[${new Date().toISOString()}] API server running on port ${port}`);
     console.log(`[${new Date().toISOString()}] Message queue enabled with ${DELAY_BETWEEN_MESSAGES_MS / 1000}s delay between messages`);
     if (!process.env.API_KEY) {
       console.log(`[${new Date().toISOString()}] WARNING: API_KEY not set - API authentication is disabled`);
     }
+  });
+
+  // Single-instance guard: the API port doubles as the lock. A second copy of
+  // the bot would receive every WAHA event too and answer / moderate twice, and
+  // it used to keep running silently without an API. Refuse to start instead.
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[${new Date().toISOString()}] FATAL: port ${port} is already in use - another copy of the bot is running. Stop it first. Exiting.`);
+      process.exit(1);
+    }
+    console.error(`[${new Date().toISOString()}] API server error:`, err);
   });
 }
